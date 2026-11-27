@@ -10,35 +10,47 @@ use crate::shards::shard::PeerId;
 /// The rank comes from the source's clocks and WAL delta bounds, without reading its WAL. It
 /// runs the clock checks of [`super::resolve_wal_delta`] exactly, and estimates whether the WAL
 /// scan reaches far enough back.
+///
+/// A source that covers the recovery point always ranks above one that needs a repair, even if
+/// its record estimate exceeds what its WAL delta scan can read. The repair overwrites the
+/// recovering peer's orphan operations, while the covering source has them. Even if its WAL delta
+/// fails, the fallback transfer copies its state, with those operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceRank {
     /// The source has every clock of the recovery point, at its tick or above
-    Covers {
-        /// How many more records the WAL delta scan could read than the delta likely has
-        spare_records: u64,
-    },
+    Covers { records: RecordEstimate },
     /// The recovering peer is ahead of the source only on its own clocks
     ///
     /// The WAL delta transfer repairs the recovering peer's orphan operations.
-    NeedsRepair {
-        /// How many more records the WAL delta scan could read than the delta likely has
-        spare_records: u64,
-    },
+    NeedsRepair { records: RecordEstimate },
     /// The source didn't report its WAL delta bounds, on an older version
     Unknown,
-    /// The source likely can't resolve the WAL delta
+    /// The source can't resolve the WAL delta
     Fails(SourceRankFailure),
 }
 
-/// Why a source likely can't resolve a WAL delta, see [`SourceRank::Fails`]
+/// Records of the WAL delta compared with the records the WAL delta scan can read
+///
+/// Each update advances one clock by one tick, so the ticks the source is ahead approximate the
+/// records of the delta. Ticks can have gaps, so the estimate can be too high.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordEstimate {
+    /// The WAL delta scan can likely read every record of the delta
+    Fits {
+        /// How many more records the WAL delta scan could read than the delta likely has
+        spare_records: u64,
+    },
+    /// The delta likely has more records than the WAL delta scan can read
+    Exceeds { records: u64, tagged_records: u64 },
+}
+
+/// Why a source can't resolve a WAL delta, see [`SourceRank::Fails`]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceRankFailure {
     /// The recovering peer is ahead on clocks of other peers
     AheadOnClocksOfOtherPeers(RecoveryPoint),
     /// A clock check fails
     Clocks(WalDeltaError),
-    /// The delta likely has more records than the WAL delta scan can read
-    TaggedRecords { records: u64, tagged_records: u64 },
 }
 
 impl SourceRank {
@@ -96,35 +108,51 @@ impl SourceRank {
             return Self::Fails(SourceRankFailure::Clocks(err));
         }
 
-        // Each update advances one clock by one tick, so the ticks we're ahead approximate the
-        // records of the delta
-        let records = newest_clocks.ticks_ahead_of(&recovery_point);
-
-        let Some(spare_records) = bounds.tagged_records.checked_sub(records) else {
-            let failure = SourceRankFailure::TaggedRecords {
-                records,
-                tagged_records: bounds.tagged_records,
-            };
-
-            return Self::Fails(failure);
-        };
+        let records = RecordEstimate::new(
+            newest_clocks.ticks_ahead_of(&recovery_point),
+            bounds.tagged_records,
+        );
 
         if needs_repair {
-            Self::NeedsRepair { spare_records }
+            Self::NeedsRepair { records }
         } else {
-            Self::Covers { spare_records }
+            Self::Covers { records }
         }
     }
 
     /// Key to sort sources by, best first
     ///
-    /// Sorts by rank, then by the most spare records.
-    pub fn sort_key(&self) -> (u8, Reverse<u64>) {
+    /// Sorts by rank, and within a rank, sources whose record estimate fits come first, by the
+    /// most spare records, then sources whose estimate exceeds the least.
+    pub fn sort_key(&self) -> (u8, Reverse<u64>, u64) {
         match self {
-            Self::Covers { spare_records } => (0, Reverse(*spare_records)),
-            Self::NeedsRepair { spare_records } => (1, Reverse(*spare_records)),
-            Self::Unknown => (2, Reverse(0)),
-            Self::Fails(_) => (3, Reverse(0)),
+            Self::Covers { records } => records.sort_key(0),
+            Self::NeedsRepair { records } => records.sort_key(2),
+            Self::Unknown => (4, Reverse(0), 0),
+            Self::Fails(_) => (5, Reverse(0), 0),
+        }
+    }
+}
+
+impl RecordEstimate {
+    fn new(records: u64, tagged_records: u64) -> Self {
+        match tagged_records.checked_sub(records) {
+            Some(spare_records) => Self::Fits { spare_records },
+            None => Self::Exceeds {
+                records,
+                tagged_records,
+            },
+        }
+    }
+
+    fn sort_key(&self, rank: u8) -> (u8, Reverse<u64>, u64) {
+        match self {
+            Self::Fits { spare_records } => (rank, Reverse(*spare_records), 0),
+
+            Self::Exceeds {
+                records,
+                tagged_records,
+            } => (rank + 1, Reverse(0), records - tagged_records),
         }
     }
 }
@@ -135,6 +163,10 @@ mod tests {
 
     const RECOVERING_PEER: PeerId = 1;
     const OTHER_PEER: PeerId = 2;
+
+    fn fits(spare_records: u64) -> RecordEstimate {
+        RecordEstimate::Fits { spare_records }
+    }
 
     fn bounds(tagged_records: u64) -> WalDeltaBounds {
         WalDeltaBounds {
@@ -170,7 +202,7 @@ mod tests {
             Some(&bounds(10)),
         );
 
-        assert_eq!(rank, SourceRank::Covers { spare_records: 5 });
+        assert_eq!(rank, SourceRank::Covers { records: fits(5) });
     }
 
     #[test]
@@ -185,7 +217,7 @@ mod tests {
             Some(&bounds(0)),
         );
 
-        assert_eq!(rank, SourceRank::Covers { spare_records: 0 });
+        assert_eq!(rank, SourceRank::Covers { records: fits(0) });
     }
 
     /// The recovering peer is one tick ahead on its own clock, and has an own clock the source
@@ -208,7 +240,7 @@ mod tests {
             Some(&bounds(4)),
         );
 
-        assert_eq!(rank, SourceRank::NeedsRepair { spare_records: 2 });
+        assert_eq!(rank, SourceRank::NeedsRepair { records: fits(2) });
     }
 
     #[test]
@@ -284,8 +316,10 @@ mod tests {
         );
     }
 
+    /// The source covers the recovery point, but the WAL delta scan can read fewer records than
+    /// the delta likely has
     #[test]
-    fn test_fails_tagged_records() {
+    fn test_covers_estimate_exceeds() {
         let mut recovery_point = RecoveryPoint::default();
         recovery_point.insert_with_token(OTHER_PEER, 0, 5, 5);
 
@@ -299,32 +333,57 @@ mod tests {
             Some(&bounds(2)),
         );
 
-        let failure = SourceRankFailure::TaggedRecords {
+        let records = RecordEstimate::Exceeds {
             records: 3,
             tagged_records: 2,
         };
 
-        assert_eq!(rank, SourceRank::Fails(failure));
+        assert_eq!(rank, SourceRank::Covers { records });
     }
 
+    /// A covering source ranks above a source that needs a repair, even if its record estimate
+    /// exceeds what its WAL delta scan can read
     #[test]
     fn test_sort_key() {
         let failure = SourceRankFailure::Clocks(WalDeltaError::Cutoff);
 
+        let exceeds = |records| RecordEstimate::Exceeds {
+            records,
+            tagged_records: 2,
+        };
+
         let mut ranks = vec![
             SourceRank::Fails(failure.clone()),
             SourceRank::Unknown,
-            SourceRank::NeedsRepair { spare_records: 9 },
-            SourceRank::Covers { spare_records: 1 },
-            SourceRank::Covers { spare_records: 5 },
+            SourceRank::NeedsRepair {
+                records: exceeds(3),
+            },
+            SourceRank::NeedsRepair { records: fits(9) },
+            SourceRank::Covers {
+                records: exceeds(5),
+            },
+            SourceRank::Covers {
+                records: exceeds(3),
+            },
+            SourceRank::Covers { records: fits(1) },
+            SourceRank::Covers { records: fits(5) },
         ];
 
         ranks.sort_by_key(SourceRank::sort_key);
 
         let expected = vec![
-            SourceRank::Covers { spare_records: 5 },
-            SourceRank::Covers { spare_records: 1 },
-            SourceRank::NeedsRepair { spare_records: 9 },
+            SourceRank::Covers { records: fits(5) },
+            SourceRank::Covers { records: fits(1) },
+            SourceRank::Covers {
+                records: exceeds(3),
+            },
+            SourceRank::Covers {
+                records: exceeds(5),
+            },
+            SourceRank::NeedsRepair { records: fits(9) },
+            SourceRank::NeedsRepair {
+                records: exceeds(3),
+            },
             SourceRank::Unknown,
             SourceRank::Fails(failure),
         ];

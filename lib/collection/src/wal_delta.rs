@@ -560,7 +560,7 @@ mod tests {
     use crate::shards::local_shard::clock_map::{ClockMap, RecoveryPoint};
     use crate::shards::replica_set::clock_set::ClockSet;
     use crate::shards::shard::PeerId;
-    use crate::wal_delta::source_rank::SourceRank;
+    use crate::wal_delta::source_rank::{RecordEstimate, SourceRank};
 
     fn fixture_empty_wal() -> (RecoverableWal, TempDir) {
         let dir = Builder::new().prefix("wal_test").tempdir().unwrap();
@@ -1926,8 +1926,9 @@ mod tests {
         assert_eq!(wal.wal_delta_bounds().await, expected);
     }
 
-    /// When every tick of the source's clock is a record in its WAL, the estimate of the source
-    /// rank is exact: the source resolves the WAL delta if and only if its rank is `Covers`.
+    /// When every tick of the source's clock is a record in its WAL, the record estimate of the
+    /// source rank is exact: the source resolves the WAL delta if and only if its rank is `Covers`
+    /// and the estimate fits.
     #[tokio::test]
     async fn test_source_rank_agrees_with_resolve_wal_delta() {
         const RECOVERING_PEER: PeerId = 2;
@@ -1966,12 +1967,17 @@ mod tests {
 
                 let resolve_result = wal.resolve_wal_delta(recovery_point).await;
 
-                match rank {
-                    SourceRank::Covers { .. } => assert!(
+                match &rank {
+                    SourceRank::Covers {
+                        records: RecordEstimate::Fits { .. },
+                    } => assert!(
                         resolve_result.is_ok(),
                         "tick {tick}: ranked {rank:?}, but resolving failed: {resolve_result:?}",
                     ),
-                    SourceRank::Fails(_) => assert!(
+                    SourceRank::Covers {
+                        records: RecordEstimate::Exceeds { .. },
+                    }
+                    | SourceRank::Fails(_) => assert!(
                         resolve_result.is_err(),
                         "tick {tick}: ranked {rank:?}, but resolving succeeded: {resolve_result:?}",
                     ),
