@@ -57,12 +57,16 @@ def submit_untagged_update(peer_uri: str):
 def restart_and_wait_recovered(
     peer_dir: pathlib.Path, bootstrap_uri: str, port: int, peer_id: int, other_uri: str,
 ) -> str:
-    """Restart R, and wait until it recovers its replica automatically."""
+    """Restart R, and wait until it recovers its replica automatically.
+
+    Waits for R's own view too: until R sees its replica as Active, it reads from other replicas.
+    """
     uri = start_peer(peer_dir, "peer_0_2_restarted.log", bootstrap_uri, port=port, extra_env=WAL_DELTA_TRANSFER_ENV)
     wait_for_peer_online(uri, "/")
-    wait_for(check_replica_state, other_uri, peer_id, "Active")
-    wait_for_collection_shard_transfers_count(other_uri, COLLECTION_NAME, 0)
-    wait_for_all_replicas_active(other_uri, COLLECTION_NAME)
+    for view_uri in (other_uri, uri):
+        wait_for(check_replica_state, view_uri, peer_id, "Active")
+        wait_for_collection_shard_transfers_count(view_uri, COLLECTION_NAME, 0)
+        wait_for_all_replicas_active(view_uri, COLLECTION_NAME)
     return uri
 
 
@@ -186,11 +190,11 @@ def test_wal_delta_source_with_untagged_record(tmp_path: pathlib.Path):
     r_uri = restart_and_wait_recovered(peer_dirs[-1], bootstrap_uri, r_port, r_peer_id, a_uri)
     peer_api_uris[-1] = r_uri
 
-    # R ranked A as failing on its tagged records, ranked C first, and requested a WAL delta from
-    # C, which C resolved without falling back
+    # Both cover R, but R estimated more records than A's WAL delta scan can read. R ranked C first,
+    # and requested a WAL delta from C, which C resolved without falling back
     r_log_text = read_log("peer_0_2_restarted.log")
-    assert f"({a_peer_id}, Fails(TaggedRecords" in r_log_text
-    assert f"by requesting it from {c_peer_id}, ranked as WAL delta source: Covers" in r_log_text
+    assert f"({a_peer_id}, Covers {{ records: Exceeds" in r_log_text
+    assert f"by requesting it from {c_peer_id}, ranked as WAL delta source: Covers {{ records: Fits" in r_log_text
 
     c_log_text = read_log("peer_0_1.log")
     assert f"transfer to peer {r_peer_id} using diff transfer" in c_log_text
