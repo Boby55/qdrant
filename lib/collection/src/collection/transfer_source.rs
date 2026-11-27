@@ -18,13 +18,11 @@ const SOURCE_RECOVERY_POINT_TIMEOUT: Duration = Duration::from_secs(1);
 pub(super) struct TransferSource {
     pub peer_id: PeerId,
 
-    /// Rank as the source of a WAL delta, `None` for other transfer methods
-    pub rank: Option<SourceRank>,
-
-    /// Whether the source answered our recovery point request
+    /// Rank as the source of a WAL delta, `None` if we didn't rank the sources
     ///
-    /// An answer shows that the source's replica is available.
-    pub answered: bool,
+    /// A ranked source answered our recovery point request, which shows that its replica is
+    /// available.
+    pub rank: Option<SourceRank>,
 }
 
 impl TransferSource {
@@ -32,7 +30,6 @@ impl TransferSource {
         Self {
             peer_id,
             rank: None,
-            answered: false,
         }
     }
 }
@@ -41,9 +38,12 @@ impl TransferSource {
 /// sources, best first
 ///
 /// For a WAL delta, ask the candidates for their recovery points, and sort them by
-/// [`SourceRank`]. Ties keep the order of `candidates`. If this peer's recovery point is empty,
-/// every WAL delta fails, so choose `default_method` instead. Other methods keep the order of
-/// `candidates`.
+/// [`SourceRank`]. Ties keep the order of `candidates`. Drop candidates that fail to answer or time
+/// out, like candidates that fail a health check: each dead shard then waits at most one timeout
+/// per call, however many candidates are down.
+///
+/// If this peer's recovery point is empty, every WAL delta fails, so choose `default_method`
+/// instead. Other methods keep the order of `candidates`.
 pub(super) async fn order_transfer_sources(
     collection_name: &str,
     replica_set: &ShardReplicaSet,
@@ -110,43 +110,39 @@ pub(super) async fn order_transfer_sources(
 
     let mut sources: Vec<_> = responses
         .into_iter()
-        .map(|(peer_id, response)| {
+        .filter_map(|(peer_id, response)| {
             let remote_recovery_point = match response {
-                Ok(Ok(remote_recovery_point)) => Some(remote_recovery_point),
+                Ok(Ok(remote_recovery_point)) => remote_recovery_point,
 
                 Ok(Err(err)) => {
                     log::trace!("Failed to get recovery point from peer {peer_id}: {err}");
-                    None
+                    return None;
                 }
 
                 Err(_elapsed) => {
                     log::trace!("Timed out getting recovery point from peer {peer_id}");
-                    None
+                    return None;
                 }
             };
 
-            let answered = remote_recovery_point.is_some();
+            let RemoteRecoveryPoint {
+                recovery_point: newest_clocks,
+                wal_delta_bounds,
+            } = remote_recovery_point;
 
-            let rank = match remote_recovery_point {
-                Some(RemoteRecoveryPoint {
-                    recovery_point: newest_clocks,
-                    wal_delta_bounds,
-                }) => SourceRank::new(
-                    &recovery_point,
-                    this_peer_id,
-                    &newest_clocks,
-                    wal_delta_bounds.as_ref(),
-                ),
+            let rank = SourceRank::new(
+                &recovery_point,
+                this_peer_id,
+                &newest_clocks,
+                wal_delta_bounds.as_ref(),
+            );
 
-                None => SourceRank::Unknown,
-            };
-
-            (peer_id, rank, answered)
+            Some((peer_id, rank))
         })
         .collect();
 
     // Stable sort, so ties keep the order of the candidates
-    sources.sort_by_key(|(_peer_id, rank, _answered)| rank.sort_key());
+    sources.sort_by_key(|(_peer_id, rank)| rank.sort_key());
 
     log::debug!(
         "Ranked WAL delta sources for shard {}:{} on peer {this_peer_id}: {sources:?}",
@@ -156,10 +152,9 @@ pub(super) async fn order_transfer_sources(
 
     let sources = sources
         .into_iter()
-        .map(|(peer_id, rank, answered)| TransferSource {
+        .map(|(peer_id, rank)| TransferSource {
             peer_id,
             rank: Some(rank),
-            answered,
         })
         .collect();
 

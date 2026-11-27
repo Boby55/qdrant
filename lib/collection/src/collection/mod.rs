@@ -1051,15 +1051,13 @@ impl Collection {
                 let TransferSource {
                     peer_id: replica_id,
                     rank,
-                    answered,
                 } = source;
 
                 // TODO: Should we, maybe, throttle/backoff this requests a bit?
-                let health_check = if answered {
-                    // Answering the recovery point request shows the replica is available
-                    Ok(())
-                } else {
-                    replica_set.health_check(replica_id).await
+                let health_check = match &rank {
+                    // A ranked source answered our recovery point request, so it's available
+                    Some(_) => Ok(()),
+                    None => replica_set.health_check(replica_id).await,
                 };
 
                 if let Err(err) = health_check {
