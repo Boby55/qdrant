@@ -827,6 +827,7 @@ pub struct HnswConfigDiff {
     /// Builds faster for vectors with about 200 dimensions or more, by how much depends on the
     /// CPU, but may be slower for fewer dimensions. `Int8` builds the graph faster than `Turbo8`,
     /// with slightly lower recall.
+    /// Builds on a remote indexer use `Turbo8` in place of `Int8`.
     #[prost(enumeration = "HnswBuildDatatype", optional, tag = "11")]
     pub build_datatype: ::core::option::Option<i32>,
 }

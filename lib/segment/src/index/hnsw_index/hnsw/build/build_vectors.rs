@@ -4,6 +4,7 @@
 //! deleted when the build ends, and searches score the segment's own vectors.
 
 use std::path::Path;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 
 use common::generic_consts::{Random, Sequential};
@@ -61,30 +62,7 @@ impl BuildVectors {
         max_threads: usize,
         stopped: &AtomicBool,
     ) -> OperationResult<Option<Self>> {
-        let build_datatype = match build_datatype.unwrap_or_default() {
-            HnswBuildDatatype::Float32 => return Ok(None),
-            build_datatype @ (HnswBuildDatatype::Turbo8 | HnswBuildDatatype::Int8) => {
-                build_datatype
-            }
-        };
-        if quantized.is_some() {
-            debug!("build datatype {build_datatype:?} ignored: the vectors are quantized");
-            return Ok(None);
-        }
-        if build_datatype == HnswBuildDatatype::Turbo8 && turbo8_scores_slowly(storage.distance()) {
-            debug!(
-                "build datatype {build_datatype:?} ignored: Turbo8 scores {:?} distances slower \
-                 than float32",
-                storage.distance(),
-            );
-            return Ok(None);
-        }
-        let Some(dim) = dense_float32_dim(storage) else {
-            debug!(
-                "build datatype {build_datatype:?} ignored: {:?} storage with {} vectors",
-                storage.datatype(),
-                storage.total_vector_count(),
-            );
+        let Some((build_datatype, dim)) = applicable(build_datatype, storage, quantized) else {
             return Ok(None);
         };
 
@@ -129,6 +107,111 @@ impl BuildVectors {
             Some(Self::Int8 { quantized, _dir: _ }) => (storage, Some(quantized.as_ref())),
         }
     }
+}
+
+/// What a remote build that falls back needs to build from the build vectors, as a local build
+/// would have: it prepares them only then. They go to `slot`, which outlives the builders that
+/// borrow them.
+#[derive(Clone, Copy)]
+#[cfg_attr(
+    not(feature = "remote-indexing"),
+    expect(dead_code, reason = "only remote builds fall back")
+)]
+pub(super) struct FallbackBuildVectors<'a> {
+    pub slot: &'a OnceLock<BuildVectors>,
+    pub build_datatype: Option<HnswBuildDatatype>,
+    pub index_path: &'a Path,
+    pub vector_storage: &'a VectorStorageEnum,
+    pub quantized: Option<&'a QuantizedVectors>,
+    pub max_threads: usize,
+}
+
+#[cfg_attr(
+    not(feature = "remote-indexing"),
+    expect(dead_code, reason = "only remote builds fall back")
+)]
+impl<'a> FallbackBuildVectors<'a> {
+    /// The vector storage and quantized vectors to build from, see [`BuildVectors::select`],
+    /// with the build vectors prepared in `slot`. `None` if the build datatype doesn't apply.
+    pub fn prepare(
+        self,
+        stopped: &AtomicBool,
+    ) -> OperationResult<Option<(&'a VectorStorageEnum, Option<&'a QuantizedVectors>)>> {
+        let slot: &'a OnceLock<BuildVectors> = self.slot;
+        let build_vectors = match slot.get() {
+            Some(build_vectors) => build_vectors,
+            None => {
+                let Some(build_vectors) = BuildVectors::prepare(
+                    self.build_datatype,
+                    self.index_path,
+                    self.vector_storage,
+                    self.quantized,
+                    self.max_threads,
+                    stopped,
+                )?
+                else {
+                    return Ok(None);
+                };
+                slot.get_or_init(|| build_vectors)
+            }
+        };
+        Ok(Some(BuildVectors::select(
+            Some(build_vectors),
+            self.vector_storage,
+            self.quantized,
+        )))
+    }
+}
+
+/// The datatype a build of `storage` scores for `build_datatype`, `Turbo8` or `Int8`, and the
+/// dimension of the vectors. `None` (logged) to build from the segment's own vectors: see
+/// [`BuildVectors::prepare`].
+pub(super) fn applicable(
+    build_datatype: Option<HnswBuildDatatype>,
+    storage: &VectorStorageEnum,
+    quantized: Option<&QuantizedVectors>,
+) -> Option<(HnswBuildDatatype, usize)> {
+    let build_datatype = match build_datatype.unwrap_or_default() {
+        HnswBuildDatatype::Float32 => return None,
+        build_datatype @ (HnswBuildDatatype::Turbo8 | HnswBuildDatatype::Int8) => build_datatype,
+    };
+    if quantized.is_some() {
+        debug!("build datatype {build_datatype:?} ignored: the vectors are quantized");
+        return None;
+    }
+    if build_datatype == HnswBuildDatatype::Turbo8 && turbo8_scores_slowly(storage.distance()) {
+        debug!(
+            "build datatype {build_datatype:?} ignored: Turbo8 scores {:?} distances slower \
+             than float32",
+            storage.distance(),
+        );
+        return None;
+    }
+    let Some(dim) = dense_float32_dim(storage) else {
+        debug!(
+            "build datatype {build_datatype:?} ignored: {:?} storage with {} vectors",
+            storage.datatype(),
+            storage.total_vector_count(),
+        );
+        return None;
+    };
+    Some((build_datatype, dim))
+}
+
+/// The dimension of the Turbo8 codes a remote build of `storage` sends for `build_datatype`.
+/// Remote indexing encodes Turbo8 only: `int8` goes remote as `turbo8`, where a local `turbo8`
+/// build would apply. `None` to send what the build sends without a build datatype.
+#[cfg(feature = "remote-indexing")]
+pub(super) fn remote_turbo8_dim(
+    build_datatype: Option<HnswBuildDatatype>,
+    storage: &VectorStorageEnum,
+    quantized: Option<&QuantizedVectors>,
+) -> Option<usize> {
+    let remote = match build_datatype.unwrap_or_default() {
+        HnswBuildDatatype::Float32 => return None,
+        HnswBuildDatatype::Turbo8 | HnswBuildDatatype::Int8 => HnswBuildDatatype::Turbo8,
+    };
+    applicable(Some(remote), storage, quantized).map(|(_, dim)| dim)
 }
 
 /// Whether Turbo8 scores pairs of `distance` slower than float32 does: for Manhattan it
@@ -315,5 +398,38 @@ mod tests {
         };
         assert!(prepare(HnswBuildDatatype::Turbo8).is_none());
         assert!(prepare(HnswBuildDatatype::Int8).is_some());
+    }
+
+    /// Remote builds encode Turbo8 for `turbo8` and `int8`, and float32 is sent where a local
+    /// `turbo8` build would not apply: Manhattan.
+    #[test]
+    #[cfg(feature = "remote-indexing")]
+    fn remote_turbo8_skips_manhattan() {
+        let _scope = common::ambient::test_guard();
+        let dir = Builder::new().prefix("remote_turbo8").tempdir().unwrap();
+        let storage = |distance| {
+            let mut storage = open_appendable_memmap_vector_storage(
+                VectorStorageDatatype::Float32,
+                &dir.path().join(format!("{distance:?}")),
+                4,
+                distance,
+                AdviceSetting::Global,
+                true,
+            )
+            .unwrap();
+            for key in 0..3 {
+                storage
+                    .insert_vector(key, VectorRef::from(&[1.0, 2.0, 3.0, 4.0][..]))
+                    .unwrap();
+            }
+            storage
+        };
+        let (cosine, manhattan) = (storage(Distance::Cosine), storage(Distance::Manhattan));
+        let remote =
+            |build_datatype, storage| remote_turbo8_dim(Some(build_datatype), storage, None);
+        assert_eq!(remote(HnswBuildDatatype::Turbo8, &cosine), Some(4));
+        assert_eq!(remote(HnswBuildDatatype::Int8, &cosine), Some(4));
+        assert_eq!(remote(HnswBuildDatatype::Float32, &cosine), None);
+        assert_eq!(remote(HnswBuildDatatype::Int8, &manhattan), None);
     }
 }

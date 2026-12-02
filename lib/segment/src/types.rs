@@ -946,6 +946,7 @@ pub struct HnswConfig {
     /// Builds faster for vectors with about 200 dimensions or more, by how much depends on the
     /// CPU, but may be slower for fewer dimensions. `int8` builds the graph faster than `turbo8`,
     /// with slightly lower recall.
+    /// Builds on a remote indexer use `turbo8` in place of `int8`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_datatype: Option<HnswBuildDatatype>,
 }

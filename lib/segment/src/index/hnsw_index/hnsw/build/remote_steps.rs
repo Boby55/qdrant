@@ -12,10 +12,11 @@ use common::progress_tracker::ProgressTracker;
 use log::debug;
 
 use super::block_filter::{BlockSkip, max_block_size};
+use super::build_vectors::{FallbackBuildVectors, remote_turbo8_dim};
 use super::graph_builder::GraphBuilder;
 use super::payload_blocks::{BlockLoader, PayloadBlock, field_payload_blocks};
 pub(super) use super::remote_builder::RemoteBuildArgs;
-use super::remote_builder::{RemoteBuilder, worth_remote};
+use super::remote_builder::{RemoteBuilder, RemoteEncoding, worth_remote};
 use crate::common::operation_error::OperationResult;
 use crate::index::hnsw_index::config::HnswGraphConfig;
 use crate::index::hnsw_index::graph_algorithm::MainGraphAlgorithm;
@@ -26,7 +27,7 @@ use crate::index::hnsw_index::remote::metrics::REMOTE_INDEXING_METRICS;
 use crate::index::hnsw_index::remote::wire::{BlockPlan, PlannedBlock, VectorSource};
 use crate::index::hnsw_index::remote::{TaskScope, remote_indexer, remote_indexing_enabled};
 use crate::index::struct_payload_index::StructPayloadIndex;
-use crate::types::{PayloadFieldSchema, PayloadKeyType};
+use crate::types::{HnswBuildDatatype, PayloadFieldSchema, PayloadKeyType, VectorStorageDatatype};
 use crate::vector_storage::quantized::quantized_vectors::QuantizedVectors;
 use crate::vector_storage::{VectorStorageEnum, VectorStorageRead as _};
 
@@ -36,13 +37,14 @@ pub(super) type FallbackBlocks = BlockPlan;
 /// What a remote build needs, if a remote indexer is configured and enabled, the storage can
 /// be built remotely, and the vector data is large enough (D3, D11). Multivector storages are
 /// always built locally. Whether the build actually goes remote is decided by
-/// `GraphBuilder::select`.
+/// `GraphBuilder::select`. A `build_datatype` that applies sends Turbo8 codes of the vectors.
 pub(super) fn build_args(
     path: &Path,
     vector_storage: &Arc<AtomicRefCell<VectorStorageEnum>>,
     vector_storage_ref: &VectorStorageEnum,
     quantized_vectors: &Arc<AtomicRefCell<Option<QuantizedVectors>>>,
     quantized_vectors_ref: Option<&QuantizedVectors>,
+    build_datatype: Option<HnswBuildDatatype>,
     progress: &ProgressTracker,
 ) -> Option<RemoteBuildArgs> {
     // Checked for new builds only: one that already went remote keeps its indexer
@@ -81,6 +83,25 @@ pub(super) fn build_args(
         None => (VectorSource::Storage, None),
     };
 
+    // Without codes to send, a build datatype sends Turbo8 codes of the vectors, encoded as the
+    // indexer reads them: to the indexer, a Turbo8 storage
+    let encoding = match source {
+        VectorSource::Quantized => None,
+        VectorSource::Storage => {
+            remote_turbo8_dim(build_datatype, vector_storage_ref, quantized_vectors_ref)
+                .map(|_| RemoteEncoding::Turbo8)
+        }
+    };
+    let layout = match encoding {
+        Some(RemoteEncoding::Turbo8) => RemoteVectorLayout {
+            dim: layout.dim,
+            datatype: VectorStorageDatatype::Turbo8,
+            distance: layout.distance,
+            multivector_config: layout.multivector_config,
+        },
+        None => layout,
+    };
+
     Some(RemoteBuildArgs {
         indexer,
         vector_storage: vector_storage.clone(),
@@ -93,6 +114,7 @@ pub(super) fn build_args(
         source,
         quantization,
         quantized_vectors,
+        encoding,
         progress: progress.subtask("remote_build"),
     })
 }
@@ -132,12 +154,14 @@ pub(super) fn remote_builder<'a>(
     args: RemoteBuildArgs,
     payload_indexes: usize,
     main_graph: MainGraphAlgorithm,
+    fallback_build_vectors: Option<FallbackBuildVectors<'a>>,
 ) -> GraphBuilder<'a> {
     GraphBuilder::Remote(Box::new(RemoteBuilder::new(
         cpu,
         args,
         payload_indexes,
         main_graph,
+        fallback_build_vectors,
     )))
 }
 
@@ -156,7 +180,7 @@ pub(super) fn start<'f>(
         return Ok(());
     };
     let stream = remote.start();
-    let has_main_graph = remote.cpu.local().ctx.has_main_graph();
+    let has_main_graph = remote.cpu().local().ctx.has_main_graph();
     stream_payload_blocks(
         fields,
         payload_index,

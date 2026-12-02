@@ -37,11 +37,11 @@ use segment::segment::Segment;
 use segment::segment_constructor::{VectorIndexBuildArgs, build_segment};
 use segment::types::{
     BinaryQuantization, BinaryQuantizationConfig, CompressionRatio, Condition, Distance,
-    FieldCondition, Filter, HnswConfig, HnswGlobalConfig, Indexes, MultiVectorConfig,
-    PayloadSchemaType, ProductQuantization, ProductQuantizationConfig, QuantizationConfig, Range,
-    ScalarQuantization, ScalarQuantizationConfig, ScalarType, SearchParams, SegmentConfig,
-    SeqNumberType, TurboQuantBitSize, TurboQuantQuantizationConfig, TurboQuantization,
-    VectorDataConfig, VectorStorageDatatype, VectorStorageType,
+    FieldCondition, Filter, HnswBuildDatatype, HnswConfig, HnswGlobalConfig, Indexes,
+    MultiVectorConfig, PayloadSchemaType, ProductQuantization, ProductQuantizationConfig,
+    QuantizationConfig, Range, ScalarQuantization, ScalarQuantizationConfig, ScalarType,
+    SearchParams, SegmentConfig, SeqNumberType, TurboQuantBitSize, TurboQuantQuantizationConfig,
+    TurboQuantization, VectorDataConfig, VectorStorageDatatype, VectorStorageType,
 };
 use segment::vector_storage::quantized::quantized_vectors::{
     QuantizedVectors, QuantizedVectorsStorageType,
@@ -157,10 +157,11 @@ fn build_m(
     m: usize,
     payload_m: Option<usize>,
 ) -> OperationResult<(TempDir, HNSWIndex)> {
-    build_healing(segment, permit, stopped, rng, m, payload_m, &[])
+    build_healing(segment, permit, stopped, rng, m, payload_m, &[], None)
 }
 
-/// Like [`build_m`], with the graphs of `old_indices` to heal.
+/// Like [`build_m`], with the graphs of `old_indices` to heal, from `build_datatype`.
+#[allow(clippy::too_many_arguments)]
 fn build_healing(
     segment: &Segment,
     permit: Arc<ResourcePermit>,
@@ -169,6 +170,7 @@ fn build_healing(
     m: usize,
     payload_m: Option<usize>,
     old_indices: &[Arc<AtomicRefCell<VectorIndexEnum>>],
+    build_datatype: Option<HnswBuildDatatype>,
 ) -> OperationResult<(TempDir, HNSWIndex)> {
     let hnsw_dir = Builder::new().prefix("hnsw_dir").tempdir().unwrap();
     let data = &segment.vector_data[DEFAULT_VECTOR_NAME];
@@ -190,7 +192,7 @@ fn build_healing(
                 inline_storage: None,
                 indexing_algorithm: None,
                 indexing_effort: None,
-                build_datatype: None,
+                build_datatype,
             },
         },
         VectorIndexBuildArgs {
@@ -214,9 +216,21 @@ fn build_with(
     stopped: &AtomicBool,
     rng: &mut StdRng,
 ) -> OperationResult<(TempDir, HNSWIndex)> {
+    build_with_datatype(indexer, segment, stopped, rng, None)
+}
+
+/// Like [`build_with`], from `build_datatype`.
+fn build_with_datatype(
+    indexer: &Arc<LoopbackIndexer>,
+    segment: &Segment,
+    stopped: &AtomicBool,
+    rng: &mut StdRng,
+    build_datatype: Option<HnswBuildDatatype>,
+) -> OperationResult<(TempDir, HNSWIndex)> {
     let dyn_indexer: Arc<dyn RemoteIndexer> = Arc::new(indexer.clone());
     with_thread_remote_indexer(dyn_indexer, || {
-        build(segment, Arc::new(ResourcePermit::dummy(2)), stopped, rng)
+        let permit = Arc::new(ResourcePermit::dummy(2));
+        build_healing(segment, permit, stopped, rng, 16, None, &[], build_datatype)
     })
 }
 
@@ -462,6 +476,7 @@ fn submissions_with_old_graph(old_points: u64) -> usize {
             16,
             None,
             &old_indices,
+            None,
         )
     })
     .unwrap();
@@ -607,11 +622,12 @@ fn heartbeats_keep_a_slow_task_alive() {
     );
 }
 
-/// Local and remote build of the same segment: the remote one must be as good, and must
-/// have read `expected_bytes` (within 10%).
+/// Local and remote build of the same segment, both from `build_datatype`: the remote one
+/// must be as good, and must have read `expected_bytes` (within 10%).
 fn check_remote_matches_local(
     datatype: Option<VectorStorageDatatype>,
     quantization: Option<QuantizationConfig>,
+    build_datatype: Option<HnswBuildDatatype>,
     expected_bytes: usize,
 ) {
     let _scope = ambient::test_guard();
@@ -619,11 +635,15 @@ fn check_remote_matches_local(
     let (_dir, segment) = segment_with(&mut rng, datatype, quantization);
     let stopped = AtomicBool::new(false);
 
-    let (_local_dir, local) = build(
+    let (_local_dir, local) = build_healing(
         &segment,
         Arc::new(ResourcePermit::dummy(2)),
         &stopped,
         &mut rng,
+        16,
+        None,
+        &[],
+        build_datatype,
     )
     .unwrap();
     let local_accuracy = accuracy(&segment, &local, &mut StdRng::seed_from_u64(1));
@@ -632,7 +652,8 @@ fn check_remote_matches_local(
         config(OnFailure::Local, Duration::from_secs(10)),
         vec![LoopbackBehavior::Build],
     ));
-    let (_remote_dir, remote) = build_with(&indexer, &segment, &stopped, &mut rng).unwrap();
+    let (_remote_dir, remote) =
+        build_with_datatype(&indexer, &segment, &stopped, &mut rng, build_datatype).unwrap();
     assert_eq!(
         indexer.wait_outcomes(1, Duration::from_secs(5)),
         vec![RunOutcome::Uploaded]
@@ -668,25 +689,26 @@ fn scalar_quantization_sends_quantized_vectors_only() {
                 memory: None,
             },
         })),
+        None,
         LIVE_POINTS * (DIM + 4),
     );
+}
+
+fn binary_quantization() -> QuantizationConfig {
+    QuantizationConfig::Binary(BinaryQuantization {
+        binary: BinaryQuantizationConfig {
+            always_ram: Some(true),
+            memory: None,
+            encoding: None,
+            query_encoding: None,
+        },
+    })
 }
 
 #[test]
 fn binary_quantization_sends_quantized_vectors_only() {
     // One bit per dimension, padded to 128 bits: 16 bytes for these 16 dimensions
-    check_remote_matches_local(
-        None,
-        Some(QuantizationConfig::Binary(BinaryQuantization {
-            binary: BinaryQuantizationConfig {
-                always_ram: Some(true),
-                memory: None,
-                encoding: None,
-                query_encoding: None,
-            },
-        })),
-        LIVE_POINTS * 16,
-    );
+    check_remote_matches_local(None, Some(binary_quantization()), None, LIVE_POINTS * 16);
 }
 
 #[test]
@@ -702,6 +724,7 @@ fn quantized_codes_do_not_depend_on_how_core_stores_them() {
                 memory: None,
             },
         })),
+        None,
         LIVE_POINTS * (DIM + 4),
     );
 }
@@ -719,6 +742,7 @@ fn turbo_quantization_sends_quantized_vectors_only() {
                 bits: Some(TurboQuantBitSize::Bits8),
             },
         })),
+        None,
         LIVE_POINTS * (DIM + 4),
     );
 }
@@ -736,6 +760,7 @@ fn product_quantization_sends_storage_vectors() {
                 memory: None,
             },
         })),
+        None,
         LIVE_POINTS * DIM * 4,
     );
 }
@@ -747,7 +772,43 @@ fn turbo_storage_is_built_remotely() {
     check_remote_matches_local(
         Some(VectorStorageDatatype::Turbo8),
         None,
+        None,
         LIVE_POINTS * (DIM + 4),
+    );
+}
+
+#[test]
+fn build_datatype_turbo8_sends_turbo8_codes() {
+    // Encoded as the indexer reads them: 16 bytes of codes plus 4 for Cosine, instead of 64
+    // bytes of float32
+    check_remote_matches_local(
+        None,
+        None,
+        Some(HnswBuildDatatype::Turbo8),
+        LIVE_POINTS * (DIM + 4),
+    );
+}
+
+#[test]
+fn build_datatype_int8_sends_turbo8_codes() {
+    // Remote indexing encodes Turbo8 only: `int8` goes remote as `turbo8`
+    check_remote_matches_local(
+        None,
+        None,
+        Some(HnswBuildDatatype::Int8),
+        LIVE_POINTS * (DIM + 4),
+    );
+}
+
+#[test]
+fn quantized_vectors_send_their_codes_with_a_build_datatype() {
+    // The build datatype doesn't apply to quantized vectors: their binary codes are sent, 16
+    // bytes per vector, not Turbo8's 20
+    check_remote_matches_local(
+        None,
+        Some(binary_quantization()),
+        Some(HnswBuildDatatype::Turbo8),
+        LIVE_POINTS * 16,
     );
 }
 
