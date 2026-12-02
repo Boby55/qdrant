@@ -121,3 +121,16 @@ impl fmt::Display for ReshardKey {
         write!(f, "{}/{}/{:?}", self.peer_id, self.shard_id, self.shard_key)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `resharding_state.json` as Qdrant 1.12.5 and earlier wrote it, before `uuid` existed.
+    #[test]
+    fn load_state_saved_without_uuid() {
+        let json = r#"{"peer_id":1,"shard_id":3,"shard_key":null,"direction":"up","stage":"migrating_points"}"#;
+        let state: Option<ReshardState> = serde_json::from_str(json).unwrap();
+        assert!(state.is_some());
+    }
+}
